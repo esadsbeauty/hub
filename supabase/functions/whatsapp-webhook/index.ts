@@ -3043,6 +3043,33 @@ async function processAiAgentMessage(
       conversation.id,
       "handoff_requested",
     );
+
+    // Após enviar TODAS as mensagens finais de handoff, entregar o
+    // atendimento ao humano no CRM. Fazer isso antes do envio cancelaria
+    // a orientação de urgência pelo guard de tomada humana.
+    const { data: handoffAssignments, error: handoffAssignmentError } =
+      await supabase.from("crm_ai_assignments")
+        .update({
+          assistant_type: "human",
+          automation_status: "paused",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("organization_id", connection.organization_id)
+        .eq("whatsapp_conversation_id", conversation.id)
+        .eq("assistant_type", "regina")
+        .eq("automation_status", "active")
+        .select("opportunity_id");
+    if (handoffAssignmentError) {
+      console.error("AI handoff CRM assignment update failed", {
+        conversationId: conversation.id,
+        message: handoffAssignmentError.message,
+      });
+    } else {
+      console.log("AI handoff CRM assignment updated", {
+        conversationId: conversation.id,
+        assignmentsUpdated: handoffAssignments?.length ?? 0,
+      });
+    }
   } else {
     const followupSourceAiAt =
       new Date().toISOString();
