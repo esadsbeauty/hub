@@ -556,47 +556,104 @@ async function getAiCrmRouting(
     error: whatsappConversationError,
   } = await supabase
     .from("whatsapp_conversations")
-    .select("opportunity_id")
+    .select("opportunity_id,company_id,wa_id,contact_name")
     .eq("id", whatsappConversationId)
     .eq("organization_id", organizationId)
     .maybeSingle();
 
-  if (
-    whatsappConversationError ||
-    !whatsappConversation?.opportunity_id
-  ) {
-    if (whatsappConversationError) {
-      console.error(
-        "Error loading WhatsApp conversation for AI CRM routing:",
-        {
-          organizationId,
-          whatsappConversationId,
-          code: whatsappConversationError.code,
-          message: whatsappConversationError.message,
-        },
-      );
-    } else {
-      console.log(
-        "AI CRM routing skipped: conversation has no opportunity",
-        {
-          organizationId,
-          whatsappConversationId,
-        },
-      );
+  if (whatsappConversationError || !whatsappConversation) {
+    console.error("Error loading WhatsApp conversation for AI CRM routing:", {
+      organizationId,
+      whatsappConversationId,
+      code: whatsappConversationError?.code ?? null,
+      message: whatsappConversationError?.message ?? null,
+    });
+    return { allowed: false, stage: "blocked", opportunityId: null as string | null };
+  }
+
+  // Cadastro automático SOMENTE quando autorizado no CRM desta organização.
+  // Evita que novas conversas orgânicas fiquem sem oportunidade e sejam
+  // bloqueadas pelo roteamento da assistente comercial.
+  let linkedOpportunityId: string | null =
+    whatsappConversation.opportunity_id ?? null;
+
+  if (!linkedOpportunityId &&
+      crmConfig.auto_create_whatsapp_opportunity === true &&
+      typeof whatsappConversation.wa_id === "string" &&
+      whatsappConversation.wa_id.trim()) {
+    const { data: lead, error: leadError } = await supabase.rpc(
+      "upsert_whatsapp_inbound_lead",
+      {
+        p_organization_id: organizationId,
+        p_name: whatsappConversation.contact_name || whatsappConversation.wa_id,
+        p_whatsapp: whatsappConversation.wa_id,
+      },
+    );
+
+    if (leadError || !lead?.opportunity_id) {
+      console.error("AI automatic WhatsApp lead registration failed", {
+        organizationId,
+        whatsappConversationId,
+        code: leadError?.code ?? null,
+        message: leadError?.message ?? null,
+      });
+      return { allowed: false, stage: "blocked", opportunityId: null as string | null };
     }
 
-    return {
-      allowed: false,
-      stage: "blocked",
-      opportunityId: null as string | null,
-    };
+    // Confirma o vínculo antes de encaminhar a mensagem para a IA.
+    const { error: linkError } = await supabase
+      .from("whatsapp_conversations")
+      .update({
+        company_id: lead.company_id,
+        opportunity_id: lead.opportunity_id,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", whatsappConversationId)
+      .eq("organization_id", organizationId)
+      .is("opportunity_id", null);
+
+    if (linkError) {
+      console.error("AI WhatsApp opportunity link failed", {
+        organizationId,
+        whatsappConversationId,
+        code: linkError.code,
+      });
+      return { allowed: false, stage: "blocked", opportunityId: null as string | null };
+    }
+
+    // Em uma execução concorrente, outra mensagem pode ter feito o vínculo.
+    const { data: linkedConversation, error: linkedError } = await supabase
+      .from("whatsapp_conversations")
+      .select("opportunity_id")
+      .eq("id", whatsappConversationId)
+      .eq("organization_id", organizationId)
+      .maybeSingle();
+
+    if (linkedError || !linkedConversation?.opportunity_id) {
+      return { allowed: false, stage: "blocked", opportunityId: null as string | null };
+    }
+
+    linkedOpportunityId = linkedConversation.opportunity_id;
+    console.log("AI WhatsApp opportunity linked", {
+      organizationId,
+      whatsappConversationId,
+      opportunityId: linkedOpportunityId,
+    });
+  }
+
+  if (!linkedOpportunityId) {
+    console.log("AI CRM routing skipped: conversation has no opportunity", {
+      organizationId,
+      whatsappConversationId,
+    });
+    return { allowed: false, stage: "blocked", opportunityId: null as string | null };
   }
 
   const { data: opportunity, error: opportunityError } =
     await supabase
       .from("opportunities")
       .select("id,stage_id,status")
-      .eq("id", whatsappConversation.opportunity_id)
+      .eq("id", linkedOpportunityId)
       .eq("organization_id", organizationId)
       .maybeSingle();
 
@@ -608,7 +665,7 @@ async function getAiCrmRouting(
     if (opportunityError) {
       console.error("Error loading opportunity for AI CRM routing:", {
         organizationId,
-        opportunityId: whatsappConversation.opportunity_id,
+        opportunityId: linkedOpportunityId,
         code: opportunityError.code,
         message: opportunityError.message,
       });
@@ -618,7 +675,7 @@ async function getAiCrmRouting(
       allowed: false,
       stage: "blocked",
       opportunityId:
-        whatsappConversation.opportunity_id as string,
+        linkedOpportunityId as string,
     };
   }
 
